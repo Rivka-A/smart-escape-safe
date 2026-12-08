@@ -27,10 +27,9 @@ void hal_init() {
     pinMode(ROW_PINS[r], OUTPUT);
     digitalWrite(ROW_PINS[r], HIGH);
     pinMode(COL_PINS[r], INPUT_PULLUP);
+    pinMode(LED_PINS[r], OUTPUT);
+    digitalWrite(LED_PINS[r], LOW);
   }
-
-  pinMode(PIN_TRIG, OUTPUT);
-  pinMode(PIN_ECHO, INPUT);
 
   // Buzzer on PB4: set the direction bit in DDRB directly
   DDRB |= _BV(PB4);
@@ -73,23 +72,8 @@ char hal_keypad_read() {
   return 0;
 }
 
-uint8_t hal_pot_percent() {
-  int raw = analogRead(PIN_POT);           // 0..1023
-  return (uint8_t)((raw * 100L) / 1023);
-}
-
-int hal_distance_cm() {
-  digitalWrite(PIN_TRIG, LOW);
-  delayMicroseconds(2);
-  digitalWrite(PIN_TRIG, HIGH);
-  delayMicroseconds(10);
-  digitalWrite(PIN_TRIG, LOW);
-
-  unsigned long us = pulseIn(PIN_ECHO, HIGH, ECHO_TIMEOUT_US);
-  if (us == 0) return -1;                  // no echo
-  int cm = (int)(us / 58);
-  if (cm < 2 || cm > 400) return -1;       // outside the sensor range
-  return cm;
+int hal_light_raw() {
+  return analogRead(PIN_LIGHT);   // higher = brighter (depends on divider wiring)
 }
 
 void hal_lock(bool locked) {
@@ -100,6 +84,14 @@ void hal_buzzer(bool on) {
   // Same as digitalWrite(12, ...), but written to the PORTB register bit
   if (on) PORTB |= _BV(PB4);
   else    PORTB &= ~_BV(PB4);
+}
+
+void hal_led(uint8_t index, bool on) {
+  if (index < 4) digitalWrite(LED_PINS[index], on ? HIGH : LOW);
+}
+
+void hal_leds_all(bool on) {
+  for (uint8_t i = 0; i < 4; i++) hal_led(i, on);
 }
 
 void hal_lcd_show(const char *line0, const char *line1) {
