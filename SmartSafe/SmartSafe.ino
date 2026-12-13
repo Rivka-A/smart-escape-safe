@@ -1,10 +1,10 @@
+
 // SmartSafe - three-stage safe
-//   Stage 1: keypad code            (something you know)
-//   Stage 2: PC challenge/response  (something you have)
-//   Stage 3: memory game with a hidden rule (something you know how to do)
-//            In round k (1..4) the item number k of the shown sequence is
-//            skipped. Repeating the full sequence fails silently.
-// Application logic only. All hardware access goes through hal.h.
+// Stage 1: keypad code
+// Stage 2: PC challenge/response
+// Stage 3: memory game
+// Two rounds. Each sequence is shown twice.
+// The first LED is always skipped when entering the answer.
 
 #include "config.h"
 #include "hal.h"
@@ -30,15 +30,22 @@ static uint16_t challenge = 0;
 static unsigned long authDeadline = 0;
 
 // stage 3
-static uint8_t gameRound = 0;                    // 0..GAME_ROUNDS-1
-static uint8_t seq[SEQ_LEN];                     // what the safe shows
-static uint8_t expectedSeq[SEQ_LEN - 1];         // what the owner must press
+static const uint8_t GAME_TOTAL_ROUNDS = 2;
+static const unsigned long SHOW_PAUSE_MS = 3000;
+
+static uint8_t gameRound = 0;
+static uint8_t seq[SEQ_LEN];
+static uint8_t expectedSeq[SEQ_LEN - 1];
+
 static uint8_t showIdx = 0;
 static bool showOn = false;
+static uint8_t showPass = 0;
+static bool showPause = false;
+
 static unsigned long phaseStart = 0;
 static uint8_t inputIdx = 0;
 static unsigned long lastKeyTime = 0;
-static int8_t fbLed = -1;                        // LED lit as key feedback
+static int8_t fbLed = -1;
 static unsigned long fbOffAt = 0;
 static unsigned long noticeUntil = 0;
 
@@ -55,6 +62,7 @@ static uint8_t uartLen = 0;
 static bool uartOverflow = false;
 
 // ---------------- helpers ----------------
+
 static void beep(unsigned long ms) {
   beepUntil = millis() + ms;
 }
@@ -65,22 +73,30 @@ static void clearCode() {
 }
 
 static void issueChallenge() {
-  challenge = (uint16_t)random(1000, 10000);
+  challenge = (uint16_t)random(100, 294);
   authDeadline = millis() + AUTH_TIMEOUT_MS;
+
   Serial.print(F("CHALLENGE:"));
   Serial.println(challenge);
 }
 
 static uint16_t expectedResponse() {
-  return (uint16_t)(((uint32_t)challenge * 31UL + SHARED_KEY) % 10000UL);
+  return (uint16_t)(challenge * 34UL);
 }
 
-// Build a new random sequence and the sequence the owner must enter.
+// Build a new random sequence.
+// The first item is always skipped.
 static void startRound() {
-  for (uint8_t i = 0; i < SEQ_LEN; i++) seq[i] = (uint8_t)random(4);
-  uint8_t j = 0;
   for (uint8_t i = 0; i < SEQ_LEN; i++) {
-    if (i != gameRound) expectedSeq[j++] = seq[i];   // hidden rule: skip item #round
+    seq[i] = (uint8_t)random(4);
+  }
+
+  uint8_t j = 0;
+
+  for (uint8_t i = 0; i < SEQ_LEN; i++) {
+    if (i != 0) {
+      expectedSeq[j++] = seq[i];
+    }
   }
 }
 
@@ -95,42 +111,53 @@ static void startGame() {
 static void setState(State s) {
   state = s;
   stateSince = millis();
-  lastLcd = 0;                           // force a redraw
+  lastLcd = 0;
   fbLed = -1;
+
   hal_leds_all(s == ST_OPEN);
   hal_lock(s != ST_OPEN);
+
   Serial.print(F("STATE:"));
   Serial.println(STATE_NAMES[s]);
+
   switch (s) {
     case ST_LOCKED:
     case ST_CODE:
       clearCode();
       break;
+
     case ST_AUTH:
       issueChallenge();
       break;
+
     case ST_SHOW:
       showIdx = 0;
       showOn = false;
+      showPass = 0;
+      showPause = true;
       phaseStart = millis();
       break;
+
     case ST_INPUT:
       inputIdx = 0;
       lastKeyTime = millis();
       break;
+
     case ST_FAULT:
       beep(500);
       break;
+
     default:
       break;
   }
 }
 
-// Count a failed attempt. Returns true if it caused a lockout.
+// Count a failed attempt.
 static bool failAttempt(const __FlashStringHelper *event) {
   Serial.println(event);
   fails++;
   beep(200);
+
   if (fails >= MAX_FAILS) {
     fails = 0;
     gameRound = 0;
@@ -138,10 +165,11 @@ static bool failAttempt(const __FlashStringHelper *event) {
     setState(ST_LOCKOUT);
     return true;
   }
+
   return false;
 }
 
-// A wrong game move looks like an ordinary retry: no hint what was wrong.
+// A wrong game move starts the game again.
 static void gameWrong(const __FlashStringHelper *event) {
   if (!failAttempt(event)) {
     gameRound = 0;
@@ -151,75 +179,100 @@ static void gameWrong(const __FlashStringHelper *event) {
   }
 }
 
+// ---------------- LCD ----------------
+
 static void render() {
   char l0[17], l1[17];
+
   switch (state) {
     case ST_LOCKED:
       snprintf(l0, sizeof(l0), "SAFE LOCKED");
       snprintf(l1, sizeof(l1), "Press any key");
       break;
+
     case ST_CODE: {
       char stars[CODE_LENGTH + 1];
-      for (uint8_t i = 0; i < CODE_LENGTH; i++) stars[i] = (i < codeLen) ? '*' : '_';
+
+      for (uint8_t i = 0; i < CODE_LENGTH; i++) {
+        stars[i] = (i < codeLen) ? '*' : '_';
+      }
+
       stars[CODE_LENGTH] = '\0';
+
       snprintf(l0, sizeof(l0), "1/3 Enter code");
       snprintf(l1, sizeof(l1), "%s", stars);
       break;
     }
+
     case ST_AUTH:
       snprintf(l0, sizeof(l0), "2/3 Verify PC");
       snprintf(l1, sizeof(l1), "Waiting for PC");
       break;
+
     case ST_SHOW:
       if (millis() < noticeUntil) {
         snprintf(l0, sizeof(l0), "Almost! Retry");
-        snprintf(l1, sizeof(l1), "Round 1/%u", GAME_ROUNDS);
+        snprintf(l1, sizeof(l1), "Round 1/%u", GAME_TOTAL_ROUNDS);
       } else {
         snprintf(l0, sizeof(l0), "3/3 Memory game");
-        snprintf(l1, sizeof(l1), "Round %u/%u Watch", gameRound + 1, GAME_ROUNDS);
+        snprintf(l1, sizeof(l1), "Round %u/%u Watch",
+                 gameRound + 1, GAME_TOTAL_ROUNDS);
       }
       break;
+
     case ST_INPUT:
       snprintf(l0, sizeof(l0), "3/3 Memory game");
-      snprintf(l1, sizeof(l1), "Round %u/%u Go!", gameRound + 1, GAME_ROUNDS);
+      snprintf(l1, sizeof(l1), "Round %u/%u Go!",
+               gameRound + 1, GAME_TOTAL_ROUNDS);
       break;
+
     case ST_OPEN:
       snprintf(l0, sizeof(l0), "OPEN!");
       snprintf(l1, sizeof(l1), "Well done");
       break;
+
     case ST_LOCKOUT:
       snprintf(l0, sizeof(l0), "LOCKED OUT");
       snprintf(l1, sizeof(l1), "Wait %lus",
                (LOCKOUT_MS - (millis() - stateSince)) / 1000 + 1);
       break;
+
     default:
       snprintf(l0, sizeof(l0), "PC NO RESPONSE");
       snprintf(l1, sizeof(l1), "Locked, waiting");
       break;
   }
+
   hal_lcd_show(l0, l1);
 }
 
 // ---------------- UART commands ----------------
+
 static void handleResponse(const char *digits) {
   if (state != ST_AUTH) {
     Serial.println(F("ERR:STATE"));
     return;
   }
+
   size_t n = strlen(digits);
   bool ok = (n >= 1 && n <= 4);
+
   for (size_t i = 0; ok && i < n; i++) {
-    if (digits[i] < '0' || digits[i] > '9') ok = false;
+    if (digits[i] < '0' || digits[i] > '9') {
+      ok = false;
+    }
   }
+
   if (!ok) {
     Serial.println(F("ERR:FORMAT"));
     return;
   }
+
   if ((uint16_t)atoi(digits) == expectedResponse()) {
     Serial.println(F("OK"));
     startGame();
   } else if (!failAttempt(F("EVENT:AUTH_FAILED"))) {
-    issueChallenge();                    // new challenge: old answers are useless
+    issueChallenge();
   }
 }
 
@@ -252,6 +305,7 @@ static void handleCommand(const char *cmd) {
 static void handleUart() {
   while (Serial.available()) {
     char c = (char)Serial.read();
+
     if (c == '\n' || c == '\r') {
       if (uartOverflow) {
         Serial.println(F("ERR:TOO_LONG"));
@@ -259,25 +313,28 @@ static void handleUart() {
         uartBuf[uartLen] = '\0';
         handleCommand(uartBuf);
       }
+
       uartLen = 0;
       uartOverflow = false;
     } else if (uartLen < UART_BUF_LEN - 1) {
-      uartBuf[uartLen++] = c;            // buffer is bounded
+      uartBuf[uartLen++] = c;
     } else {
-      uartOverflow = true;               // drop the rest of the line
+      uartOverflow = true;
     }
   }
 }
 
 // ---------------- state logic ----------------
+
 static void onKey(char k) {
   unsigned long now = millis();
 
   if (state == ST_LOCKED) {
-    if (!seeded) {                       // human timing = unpredictable seed
+    if (!seeded) {
       randomSeed(micros());
       seeded = true;
     }
+
     setState(ST_CODE);
     return;
   }
@@ -289,33 +346,52 @@ static void onKey(char k) {
       codeBuf[codeLen++] = k;
       codeBuf[codeLen] = '\0';
     }
+
     lastLcd = 0;
+
     if (codeLen == CODE_LENGTH) {
+      Serial.print(F("ENTERED:"));
+      Serial.println(codeBuf);
+
+      Serial.print(F("EXPECTED:"));
+      Serial.println(SECRET_CODE);
+
       if (strcmp(codeBuf, SECRET_CODE) == 0) {
         setState(ST_AUTH);
       } else if (!failAttempt(F("EVENT:WRONG_CODE"))) {
         clearCode();
       }
     }
+
     return;
   }
 
   if (state == ST_INPUT) {
-    if (k < '1' || k > '4') return;      // only the four game keys count
-    uint8_t idx = (uint8_t)(k - '1');
+    // Only the four colored game buttons count.
+    if (k < GAME_KEY_FIRST || k > GAME_KEY_FIRST + 3) {
+      return;
+    }
+
+    uint8_t idx = (uint8_t)(k - GAME_KEY_FIRST);
+
     lastKeyTime = now;
-    fbLed = (int8_t)idx;                 // flash the LED as feedback
+    fbLed = (int8_t)idx;
     fbOffAt = now + LED_FEEDBACK_MS;
+
     hal_led(idx, true);
 
     if (idx != expectedSeq[inputIdx]) {
       gameWrong(F("EVENT:GAME_WRONG"));
       return;
     }
+
     inputIdx++;
-    if (inputIdx >= SEQ_LEN - 1) {       // round complete
+
+    if (inputIdx >= SEQ_LEN - 1) {
+      // Round complete.
       gameRound++;
-      if (gameRound >= GAME_ROUNDS) {
+
+      if (gameRound >= GAME_TOTAL_ROUNDS) {
         fails = 0;
         setState(ST_OPEN);
       } else {
@@ -326,14 +402,44 @@ static void onKey(char k) {
   }
 }
 
+// ---------------- LED sequence display ----------------
+
 static void updateShow(unsigned long now) {
+
+  // Wait before starting or repeating the sequence.
+  if (showPause) {
+    if (now - phaseStart >= SHOW_PAUSE_MS) {
+      showPause = false;
+      phaseStart = now;
+    }
+
+    return;
+  }
+
   if (showOn) {
     if (now - phaseStart >= SHOW_ON_MS) {
+
       hal_led(seq[showIdx], false);
       showOn = false;
       phaseStart = now;
       showIdx++;
-      if (showIdx >= SEQ_LEN) setState(ST_INPUT);
+
+      // Finished displaying the sequence.
+      if (showIdx >= SEQ_LEN) {
+
+        // First presentation: prepare to show it again.
+        if (showPass == 0) {
+          showPass = 1;
+          showIdx = 0;
+          showPause = true;
+          phaseStart = now;
+        }
+
+        // Second presentation: wait for button presses.
+        else {
+          setState(ST_INPUT);
+        }
+      }
     }
   } else if (now - phaseStart >= SHOW_GAP_MS) {
     hal_led(seq[showIdx], true);
@@ -343,25 +449,36 @@ static void updateShow(unsigned long now) {
   }
 }
 
+// ---------------- sensors ----------------
+
 static void sampleSensors() {
   int light = hal_light_raw();
-  if (state == ST_OPEN) return;
+
+  if (state == ST_OPEN) {
+    return;
+  }
+
   if (!lidOpen && light > LID_OPEN_THRESHOLD) {
     lidOpen = true;
     Serial.println(F("EVENT:LID_OPEN"));
     beep(500);
-  } else if (lidOpen && light < LID_OPEN_THRESHOLD - LID_HYSTERESIS) {
+  } else if (lidOpen &&
+             light < LID_OPEN_THRESHOLD - LID_HYSTERESIS) {
     lidOpen = false;
   }
 }
 
 // ---------------- Arduino entry points ----------------
+
 void setup() {
   Serial.begin(UART_BAUD);
   hal_init();
   clearCode();
   setState(ST_LOCKED);
-  Serial.println(F("SmartSafe ready. Commands: STATUS, RESET, MUTE, LIGHT, RESP:<n>"));
+
+  Serial.println(
+    F("SmartSafe ready. Commands: STATUS, RESET, MUTE, LIGHT, RESP:<n>")
+  );
 }
 
 void loop() {
@@ -369,21 +486,28 @@ void loop() {
 
   handleUart();
 
-  if (hal_tamper_take()) {               // ISR set a flag, real work happens here
+  if (hal_tamper_take()) {
     Serial.println(F("EVENT:TAMPER"));
     beep(500);
   }
 
   char k = hal_keypad_read();
+
   if (k != 0) {
     State before = state;
     unsigned long t0 = micros();
+
     onKey(k);
-    if (state != before) {               // key press -> new state, for the response-time test
+
+    if (state != before) {
       Serial.print(F("LAT_US:"));
       Serial.println(micros() - t0);
     }
   }
+
+  // Refresh the loop timestamp after processing a key.
+  // onKey() may update lastKeyTime using a newer millis() value.
+  now = millis();
 
   if (now - lastSample >= SAMPLE_PERIOD_MS) {
     lastSample = now;
@@ -394,25 +518,40 @@ void loop() {
     case ST_SHOW:
       updateShow(now);
       break;
+
     case ST_INPUT:
-      if (now - lastKeyTime >= INPUT_TIMEOUT_MS) gameWrong(F("EVENT:GAME_TIMEOUT"));
+      if (millis() - lastKeyTime >= INPUT_TIMEOUT_MS) {
+        gameWrong(F("EVENT:GAME_TIMEOUT"));
+      }
       break;
+
     case ST_AUTH:
       if ((long)(now - authDeadline) >= 0) {
         Serial.println(F("EVENT:AUTH_TIMEOUT"));
         setState(ST_FAULT);
       }
       break;
+
     case ST_FAULT:
-      hal_leds_all((now / 250) % 2 == 0);  // blink
-      if (now - stateSince >= FAULT_MS) setState(ST_LOCKED);
+      hal_leds_all((now / 250) % 2 == 0);
+
+      if (now - stateSince >= FAULT_MS) {
+        setState(ST_LOCKED);
+      }
       break;
+
     case ST_LOCKOUT:
-      if (now - stateSince >= LOCKOUT_MS) setState(ST_LOCKED);
+      if (now - stateSince >= LOCKOUT_MS) {
+        setState(ST_LOCKED);
+      }
       break;
+
     case ST_OPEN:
-      if (now - stateSince >= OPEN_MS) setState(ST_LOCKED);
+      if (now - stateSince >= OPEN_MS) {
+        setState(ST_LOCKED);
+      }
       break;
+
     default:
       break;
   }
